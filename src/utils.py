@@ -13,6 +13,10 @@ def extract_json_from_markdown(text):
     match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
     if match:
         return match.group(1)
+    # sinaule: no (closed) fence, e.g. prose before the JSON: take the outermost {...}
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end > start:
+        return text[start : end + 1]
     return text
 
 
@@ -95,7 +99,8 @@ def replace_base_class(code: str, new_class_def: str) -> str:
 
     # Find the start line of class TeachingScene(Scene):
     for i, line in enumerate(lines):
-        if re.match(r"^\s*class\s+TeachingScene\s*\(Scene\)\s*:", line):
+        # sinaule: match any base (LLM may write TeachingScene(VoiceoverScene))
+        if re.match(r"^\s*class\s+TeachingScene\s*\(.*\)\s*:", line):
             class_start = i
             break
 
@@ -115,6 +120,8 @@ def replace_base_class(code: str, new_class_def: str) -> str:
         # Replace the original TeachingScene definition with the new one
         new_block = new_class_def.strip() + "\n\n"
         return "".join(lines[:class_start]) + new_block + "".join(lines[class_end:])
+    elif new_class_def.split("#")[0].strip() in code:
+        return code  # sinaule: import line already present
     else:
         # If TeachingScene does not exist, it should be inserted before the first class definition
         for i, line in enumerate(lines):

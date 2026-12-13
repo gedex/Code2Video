@@ -235,7 +235,7 @@ Fill in your **API credentials** in `api_config.json`.
 
 * **Visual Assets API**:
 
-  * To enrich videos with icons, set `ICONFINDER_API_KEY` from [IconFinder](https://www.iconfinder.com/account/applications).
+  * (sinaule fork) Icons, when `--use_assets` is on, come from [Iconify](https://iconify.design/) (free, no key). The IconFinder integration was removed.
 
 ### 3. Run Agents
 
@@ -289,7 +289,7 @@ src/
 │── ...
 │
 ├── assets/
-│   ├── icons/          #  downloaded visual assets cache via IconFinder API
+│   ├── icons/          #  downloaded visual assets cache (Iconify)
 │   └── reference/      # reference images
 │
 ├── json_files/         # JSON-based topic lists & metadata

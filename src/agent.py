@@ -22,6 +22,30 @@ class Section:
     title: str
     lecture_lines: List[str]
     animations: List[str]
+    # sinaule lesson spec fields
+    role: str = "segment"
+    mini_question: str = ""
+    narration: List[str] = None
+    payoff: str = ""
+    clippable: bool = True
+    clip_type: str = "none"
+    clip_title: str = ""
+    needs_context: bool = False
+
+
+STORYBOARD_MAX_TOKENS = 32000  # sinaule
+LAYOUT_FIX_ROUNDS = 2  # sinaule: max LLM layout-fix rounds per section (from TeachingScene .meta.json)
+LAYOUT_HINTS = {
+    "text_overlap": "move one of them to a free grid cell, or FadeOut / ReplacementTransform the old text before writing the new one",
+    "outside_safe_zone": "keep everything inside the grid (centre column); scale shapes down or stack vertically",
+    "in_caption_band": "nothing below grid row F (bottom 20% is reserved for captions)",
+    "small_text": "the text was shrunk to fit the ~4.5-unit-wide column (scale_factor < 1, place_in_area, stack or auto-fit). "
+                  "Shorten it, split it into 2-3 short labels stacked with VGroup(...).arrange(DOWN), or show fewer items at once; "
+                  "never use scale_factor < 1 on text",
+    "too_many_equations": "FadeOut older equations so at most 3 are on screen",
+    "static_gap": "add a small visual change (Indicate, colour change, move) at least every 5 s",
+    "no_payoff": "end construct() with self.payoff(hold=1.5) on the payoff frame",
+}
 
 
 @dataclass
@@ -46,12 +70,12 @@ class RunConfig:
     use_assets: bool = True
     api: Callable = None
     feedback_rounds: int = 2
-    iconfinder_api_key: str = ""
     max_code_token_length: int = 10000
     max_fix_bug_tries: int = 10
     max_regenerate_tries: int = 10
     max_feedback_gen_code_tries: int = 3
     max_mllm_fix_bugs_tries: int = 3
+    brief: str = ""  # sinaule: creator brief (videos/<name>/brief.md body)
 
 
 class TeachingVideoAgent:
@@ -68,10 +92,12 @@ class TeachingVideoAgent:
         self.cfg = cfg
 
         self.use_feedback = cfg.use_feedback
+        self.brief = cfg.brief
+        self._good_code: Dict[str, str] = {}
+        self._layout_rounds: Dict[str, int] = {}
         self.use_assets = cfg.use_assets
         self.API = cfg.api
         self.feedback_rounds = cfg.feedback_rounds
-        self.iconfinder_api_key = cfg.iconfinder_api_key
         self.max_code_token_length = cfg.max_code_token_length
         self.max_fix_bug_tries = cfg.max_fix_bug_tries
         self.max_regenerate_tries = cfg.max_regenerate_tries
@@ -84,21 +110,22 @@ class TeachingVideoAgent:
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         self.assets_dir = Path(*self.output_dir.parts[: self.output_dir.parts.index("CASES")]) / "assets" / "icon"
-        self.assets_dir.mkdir(exist_ok=True)
+        self.assets_dir.mkdir(parents=True, exist_ok=True)
 
         """3. ScopeRefine & Anchor Visual"""
-        self.scope_refine_fixer = ScopeRefineFixer(api, self.max_code_token_length)
+        self.scope_refine_fixer = ScopeRefineFixer(self.API, self.max_code_token_length)  # sinaule: was global `api` (undefined in spawned workers on macOS)
         self.extractor = GridPositionExtractor()
 
         """4. External Database"""
-        knowledge_ref_mapping_path = (
-            Path(*self.output_dir.parts[: self.output_dir.parts.index("CASES")]) / "json_files" / "long_video_ref_mapping.json"
-        )
-        with open(knowledge_ref_mapping_path) as f:
-            self.KNOWLEDGE2PATH = json.load(f)
-        self.knowledge_ref_img_folder = (
-            Path(*self.output_dir.parts[: self.output_dir.parts.index("CASES")]) / "assets" / "reference"
-        )
+        # sinaule: json_files/ and assets/reference/ live at the repo root, not next to src/CASES
+        repo_root = Path(__file__).resolve().parent.parent
+        knowledge_ref_mapping_path = repo_root / "json_files" / "long_video_ref_mapping.json"
+        try:
+            with open(knowledge_ref_mapping_path) as f:
+                self.KNOWLEDGE2PATH = json.load(f)
+        except FileNotFoundError:
+            self.KNOWLEDGE2PATH = {}
+        self.knowledge_ref_img_folder = repo_root / "assets" / "reference"
         self.GRID_IMG_PATH = self.knowledge_ref_img_folder / "GRID.png"
 
         """5. Data structure"""
@@ -149,7 +176,9 @@ class TeachingVideoAgent:
                 if (img_name := self.KNOWLEDGE2PATH.get(self.learning_topic)) is not None
                 else None
             )
-            prompt1 = get_prompt1_outline(knowledge_point=self.learning_topic, reference_image_path=refer_img_path)
+            prompt1 = get_prompt1_outline(
+                knowledge_point=self.learning_topic, reference_image_path=refer_img_path, brief=self.brief
+            )
 
             print(f"📝 Generating Outline...")
 
@@ -179,6 +208,7 @@ class TeachingVideoAgent:
                     if attempt == self.max_regenerate_tries:
                         raise ValueError("Outline format invalid multiple times, check prompt or API response")
 
+        self.outline_data = outline_data  # sinaule: keep color_map/title/thumbnail/clip plans for the storyboard
         self.outline = TeachingOutline(
             topic=outline_data["topic"],
             target_audience=outline_data["target_audience"],
@@ -216,16 +246,20 @@ class TeachingVideoAgent:
             )
 
             prompt2 = get_prompt2_storyboard(
-                outline=json.dumps(self.outline.__dict__, ensure_ascii=False, indent=2),
+                outline=json.dumps(self.outline_data, ensure_ascii=False, indent=2),
                 reference_image_path=refer_img_path,
+                brief=self.brief,
             )
 
-            for attempt in range(1, self.max_regenerate_tries + 1):
+            # sinaule: the storyboard (narration for every segment) is long; give it room, and
+            # don't burn 10 paid retries on a deterministic failure.
+            storyboard_tries = min(3, self.max_regenerate_tries)
+            for attempt in range(1, storyboard_tries + 1):
                 api_func = self._request_api_and_track_tokens
-                response = api_func(prompt2, max_tokens=self.max_code_token_length)
+                response = api_func(prompt2, max_tokens=STORYBOARD_MAX_TOKENS)
                 if response is None:
-                    print(f"⚠️ Outline format invalid on attempt {attempt}, retrying...")
-                    if attempt == self.max_regenerate_tries:
+                    print(f"⚠️ Storyboard request failed on attempt {attempt}, retrying...")
+                    if attempt == storyboard_tries:
                         raise ValueError("API requests failed multiple times")
                     continue
 
@@ -252,22 +286,38 @@ class TeachingVideoAgent:
                         self.enhanced_storyboard = storyboard_data
                     break
 
-                except json.JSONDecodeError:
-                    print(f"⚠️ Storyboard format invalid on attempt {attempt}, retrying...")
-                    if attempt == self.max_regenerate_tries:
+                except json.JSONDecodeError as e:
+                    finish = getattr(getattr(response, "choices", [None])[0], "finish_reason", "?")
+                    raw_file = self.output_dir / f"storyboard_invalid_{attempt}.txt"
+                    raw_file.write_text(content, encoding="utf-8")
+                    print(f"⚠️ Storyboard format invalid on attempt {attempt} ({e.msg} at char {e.pos}; "
+                          f"finish_reason={finish}; {len(content)} chars). Raw response saved to {raw_file}")
+                    if finish == "length":
+                        print("   ↳ response hit the token limit (truncated); raise STORYBOARD_MAX_TOKENS in src/agent.py")
+                    if attempt == storyboard_tries:
                         raise ValueError("Storyboard format invalid multiple times, check prompt or API response")
 
         # Parse into Section objects (using enhanced storyboard)
         self.sections = []
         for section_data in self.enhanced_storyboard["sections"]:
+            narration = section_data.get("narration") or section_data.get("lecture_lines", [])
             section = Section(
                 id=section_data["id"],
                 title=section_data["title"],
-                lecture_lines=section_data.get("lecture_lines", []),
+                lecture_lines=narration,
                 animations=section_data["animations"],
+                role=section_data.get("role", "segment"),
+                mini_question=section_data.get("mini_question", ""),
+                narration=narration,
+                payoff=section_data.get("payoff", ""),
+                clippable=bool(section_data.get("clippable", True)) and not section_data.get("needs_context", False),
+                clip_type=section_data.get("clip_type", "none"),
+                clip_title=section_data.get("clip_title", ""),
+                needs_context=bool(section_data.get("needs_context", False)),
             )
             self.sections.append(section)
 
+        self._set_section_context(self.sections)
         print(f"== Storyboard processed, {len(self.sections)} sections generated")
         return self.sections
 
@@ -280,7 +330,6 @@ class TeachingVideoAgent:
                 storyboard=storyboard_data,
                 api_function=self.API,
                 assets_dir=str(self.assets_dir),
-                iconfinder_api_key=self.iconfinder_api_key,
             )
             enhanced_storyboard_file = self.output_dir / "storyboard_with_assets.json"
             with open(enhanced_storyboard_file, "w", encoding="utf-8") as f:
@@ -353,6 +402,65 @@ class TeachingVideoAgent:
         self.section_codes[section.id] = code
         return code
 
+    def _set_section_context(self, sections) -> None:
+        """sinaule: give the repair LLM the lesson contract (class name, API, narration) per section."""
+        for sec in sections:
+            scene = f"{sec.id.title().replace('_', '')}Scene"
+            narration = "\n".join(f"  - {line}" for line in (sec.narration or sec.lecture_lines))
+            self.scope_refine_fixer.section_narration[sec.id] = list(sec.narration or sec.lecture_lines)
+            self.scope_refine_fixer.section_context[sec.id] = (
+                f"- File imports: `from manim import *` then `from sinaule_scene import *` (TeachingScene API below; never redefine it).\n"
+                f"- Class: `class {scene}(TeachingScene):` with CLIPPABLE = {sec.clippable}\n"
+                f"- Topic/language must stay as in the narration below (do not translate, do not change topic).\n"
+                f"- Mini-question (self.ask, first): {sec.mini_question!r}\n"
+                f"- Narration sentences (one `with self.say(...)` each, verbatim, in order; the first may be the mini-question):\n{narration}\n"
+                f"- End with self.payoff(hold=1.5).\n"
+                f"TeachingScene API:\n{base_class_api}"
+            )
+
+    def _layout_fix(self, section_id: str, scene_name: str) -> Optional[str]:
+        """sinaule: ask the LLM to fix layout problems reported by TeachingScene (max LAYOUT_FIX_ROUNDS)."""
+        if self._layout_rounds.get(section_id, 0) >= LAYOUT_FIX_ROUNDS:
+            return None
+        meta_file = self.output_dir / f"{scene_name}.meta.json"
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        problems = [v for v in meta.get("violations", []) if v["kind"] in LAYOUT_HINTS]
+        if not problems:
+            return None
+        self._layout_rounds[section_id] = self._layout_rounds.get(section_id, 0) + 1
+        lines = []
+        for v in problems:
+            examples = "; ".join(v.get("examples") or [v.get("detail", "")])
+            lines.append(f"{v['kind']} ({v['count']}x): {examples}. Fix: {LAYOUT_HINTS[v['kind']]}")
+        print(f"📐 {section_id}: layout fix round {self._layout_rounds[section_id]}/{LAYOUT_FIX_ROUNDS}: "
+              + ", ".join(v["kind"] for v in problems))
+        current = self.section_codes[section_id]
+        prompt = get_feedback_improve_code(
+            feedback=get_feedback_list_prefix(lines)
+            + "\nLesson contract (MUST keep):\n" + self.scope_refine_fixer.section_context.get(section_id, ""),
+            code=current,
+        )
+        response = self._request_api_and_track_tokens(prompt, max_tokens=self.max_code_token_length)
+        if response is None:
+            return None
+        try:
+            code = response.choices[0].message.content
+        except Exception:
+            return None
+        if "```python" in code:
+            code = code.split("```python")[1].split("```")[0].strip()
+        elif "```" in code:
+            code = code.split("```")[1].strip()
+        code = replace_base_class(code, base_class)
+        violation = self.scope_refine_fixer.contract_violation(section_id, code, current)
+        if violation:
+            print(f"⚠️ {section_id}: layout fix rejected ({violation}); keeping the current version")
+            return None
+        return code
+
     def debug_and_fix_code(self, section_id: str, max_fix_attempts: int = 3) -> bool:
         """Enhanced debug and fix code method"""
         if section_id not in self.section_codes:
@@ -374,12 +482,35 @@ class TeachingVideoAgent:
                         self.output_dir / "media" / "videos" / "480p15" / f"{scene_name}.mp4",
                     ]
 
+                    layout_fix_applied = False
                     for video_path in video_patterns:
                         if video_path.exists():
                             self.section_videos[section_id] = str(video_path)
+                            # sinaule: layout feedback from TeachingScene's own checks (.meta.json)
+                            self._good_code[section_id] = self.section_codes[section_id]
+                            new_code = self._layout_fix(section_id, scene_name)
+                            if new_code:
+                                self.section_codes[section_id] = new_code
+                                with open(self.output_dir / code_file, "w", encoding="utf-8") as f:
+                                    f.write(new_code)
+                                layout_fix_applied = True
+                                break
                             print(f"✅ {self.learning_topic} {section_id} finished")
                             return True
+                    if layout_fix_applied:
+                        continue  # re-render the layout-fixed code in the next attempt
 
+                if section_id in self._good_code and self.section_codes[section_id] != self._good_code[section_id]:
+                    print(f"↩️  {section_id}: layout fix broke rendering; reverting to the last good version")
+                    self.section_codes[section_id] = self._good_code[section_id]
+                    self._layout_rounds[section_id] = LAYOUT_FIX_ROUNDS  # stop layout fixing for this section
+                    with open(self.output_dir / code_file, "w", encoding="utf-8") as f:
+                        f.write(self._good_code[section_id])
+                    continue
+
+                # sinaule: keep the render error for diagnosis
+                (self.output_dir / f"{section_id}.render_error_{fix_attempt + 1}.txt").write_text(
+                    result.stderr[-20000:], encoding="utf-8")
                 current_code = self.section_codes[section_id]
                 fixed_code = self.scope_refine_fixer.fix_code_smart(section_id, current_code, result.stderr, self.output_dir)
 
@@ -585,6 +716,12 @@ class TeachingVideoAgent:
             section, agent_class, kwargs = section_data
             section_id = section.id
             agent = agent_class(**kwargs)
+            # sinaule: the worker agent starts empty. Without this it found no code for the section
+            # and regenerated it with the LLM (paying twice), and repairs ran without the lesson contract.
+            code_file = agent.output_dir / f"{section.id}.py"
+            if code_file.exists():
+                agent.section_codes[section.id] = code_file.read_text(encoding="utf-8")
+            agent._set_section_context([section])
             success = agent.render_section(section)
             video_path = agent.section_videos.get(section.id) if success else None
             return section_id, success, video_path
@@ -837,7 +974,6 @@ def build_and_parse_args():
         default="TEST",
     )
     parser.add_argument("--knowledge_file", type=str, default="long_video_topics_list.json")
-    parser.add_argument("--iconfinder_api_key", type=str, default="")
 
     # Basically invariant parameters
     parser.add_argument("--use_feedback", action="store_true", default=False)
@@ -857,6 +993,7 @@ def build_and_parse_args():
     parser.add_argument("--parallel_group_num", type=int, default=3)
     parser.add_argument("--max_concepts", type=int, help="Limit # concepts for a quick run, -1 for all", default=-1)
     parser.add_argument("--knowledge_point", type=str, help="if knowledge_file not given, can ignore", default=None)
+    parser.add_argument("--brief_file", type=str, default=None, help="sinaule: markdown brief added to outline/storyboard prompts")
 
     return parser.parse_args()
 
@@ -866,16 +1003,6 @@ if __name__ == "__main__":
 
     api, folder_name = get_api_and_output(args.API)
     folder = Path(__file__).resolve().parent / "CASES" / f"{args.folder_prefix}_{folder_name}"
-
-    _CFG_PATH = pathlib.Path(__file__).with_name("api_config.json")
-    with _CFG_PATH.open("r", encoding="utf-8") as _f:
-        _CFG = json.load(_f)
-    iconfinder_cfg = _CFG.get("iconfinder", {})
-    args.iconfinder_api_key = iconfinder_cfg.get("api_key")
-    if args.iconfinder_api_key:
-        print(f"Iconfinder API Key: {args.iconfinder_api_key}")
-    else:
-        print("WARNING: Iconfinder API key not found in config file. Using default (None).")
 
     if args.knowledge_point:
         print(f"🔄 Single knowledge point mode: {args.knowledge_point}")
@@ -889,9 +1016,16 @@ if __name__ == "__main__":
     else:
         raise ValueError("Must provide --knowledge_point | --knowledge_file")
 
+    brief = ""
+    if args.brief_file:
+        brief = pathlib.Path(args.brief_file).read_text(encoding="utf-8")
+        brief = re.sub(r"\A---\n.*?\n---\n", "", brief, flags=re.S)  # drop YAML front matter
+        brief = re.sub(r"<!--.*?-->", "", brief, flags=re.S).strip()  # drop HTML comments
+        print(f"📋 Brief: {args.brief_file} ({len(brief.split())} words)")
+
     cfg = RunConfig(
+        brief=brief,
         api=api,
-        iconfinder_api_key=args.iconfinder_api_key,
         use_feedback=args.use_feedback,
         use_assets=args.use_assets,
         max_code_token_length=args.max_code_token_length,

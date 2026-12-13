@@ -8,11 +8,10 @@ from prompts import get_prompt_download_assets, get_prompt_place_assets
 
 
 class SmartSVGDownloader:
-    def __init__(self, assets_dir: str, api_function=None, iconfinder_api_key: str = None):
+    def __init__(self, assets_dir: str, api_function=None):
         self.assets_dir = Path(assets_dir)
         self.assets_dir.mkdir(exist_ok=True)
         self.api_function = api_function
-        self.iconfinder_api_key = iconfinder_api_key
 
     def process_storyboard(self, storyboard: Dict) -> Dict:
         storyboard_data = json.loads(json.dumps(storyboard))
@@ -133,37 +132,8 @@ class SmartSVGDownloader:
         return None
 
     def _download_element(self, element: str) -> Optional[str]:
-        return self._download_iconfinder(element) or self._download_iconify(element)
-
-    def _download_iconfinder(self, element: str) -> Optional[str]:
-        try:
-            url = f"https://api.iconfinder.com/v4/icons/search?query={element}&count=1&premium=0"
-            headers = {"Authorization": f"Bearer {self.iconfinder_api_key}"}
-            resp = requests.get(url, headers=headers, timeout=10)
-            if resp.status_code != 200:
-                return None
-            data = resp.json()
-            if not data.get("icons"):
-                return None
-            raster_sizes = data["icons"][0].get("raster_sizes", [])
-            size_url = None
-            for size in [256, 128, 512]:
-                for s in raster_sizes:
-                    if s["size"] == size:
-                        size_url = s["formats"][0]["preview_url"]
-                        break
-                if size_url:
-                    break
-            if not size_url and raster_sizes:
-                size_url = raster_sizes[-1]["formats"][0]["preview_url"]
-            if size_url:
-                img_resp = requests.get(size_url, timeout=10)
-                if img_resp.status_code == 200:
-                    filepath = self.assets_dir / f"{element}.png"
-                    filepath.write_bytes(img_resp.content)
-                    return str(filepath.absolute())
-        except:
-            return None
+        # sinaule: Iconfinder API is discontinued; Iconify (free, no key) is the only source
+        return self._download_iconify(element)
 
     def _download_iconify(self, element: str) -> Optional[str]:
         try:
@@ -192,9 +162,9 @@ class SmartSVGDownloader:
 
 
 def process_storyboard_with_assets(
-    storyboard: Dict, api_function, assets_dir: str = "./assets/icon", iconfinder_api_key: str = None
+    storyboard: Dict, api_function, assets_dir: str = "./assets/icon"
 ) -> Dict:
-    downloader = SmartSVGDownloader(assets_dir, api_function, iconfinder_api_key)
+    downloader = SmartSVGDownloader(assets_dir, api_function)
     return downloader.process_storyboard(storyboard)
 
 
@@ -214,6 +184,6 @@ if __name__ == "__main__":
         ]
     }
 
-    downloader = SmartSVGDownloader("./assets/icon", request_gpt41_token, "Your API token")
+    downloader = SmartSVGDownloader("./assets/icon", request_gpt41_token)
     result = downloader.process_storyboard(sb)
     print(json.dumps(result, indent=2, ensure_ascii=False))

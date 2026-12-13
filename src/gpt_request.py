@@ -38,7 +38,7 @@ def request_claude(prompt, log_id=None, max_tokens=16384, max_retries=3):
     while retry_count < max_retries:
         try:
             response = client.chat.completions.create(
-                model="claude-4-opus",
+                model=cfg("claude", "model", "claude-sonnet-5-5"),  # sinaule: was hardcoded "claude-4-opus"
                 messages=[
                     {
                         "role": "user",
@@ -84,7 +84,7 @@ def request_claude_token(prompt, log_id=None, max_tokens=10000, max_retries=3):
     while retry_count < max_retries:
         try:
             completion = client.chat.completions.create(
-                model="claude-4-opus",
+                model=cfg("claude", "model", "claude-sonnet-5-5"),  # sinaule: was hardcoded "claude-4-opus"
                 messages=[
                     {
                         "role": "user",

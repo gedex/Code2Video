@@ -1,7 +1,7 @@
 import json
 
 
-def get_prompt2_storyboard(outline, reference_image_path):
+def get_prompt2_storyboard(outline, reference_image_path, brief=None):
 
     base_prompt = f""" 
     You are a professional education Explainer and Animator, expert at converting mathematical teaching outlines into storyboard scripts suitable for the Manim animation system.
@@ -32,48 +32,90 @@ def get_prompt2_storyboard(outline, reference_image_path):
     - Give extra attention to sections that can benefit most from the visual concepts shown in the reference image
     """
 
+
+    if brief:
+        base_prompt += f"""
+
+    ## Creator brief (MUST follow)
+    The channel creator wrote this brief. Use its must-show visuals, examples, wording and level of detail
+    in the narration and animations. Where it conflicts with the rules below, the brief wins on
+    CONTENT; the STRUCTURE and OUTPUT FORMAT rules below always apply.
+
+    <brief>
+{brief}
+    </brief>
+    """
+
     base_prompt += """
-    ## Storyboard Requirements
-    
-    ### Content Structure
-    - For key sections (max 3 sections), use up to 5 lecture lines along with their corresponding 5 animations to provide a logically coherent explanation. Other sections contains 3 lecture points and 3 corresponding animations.
-    - In key sections, assets not forbiddened.
-    - Must keep each lecture line brief [NO MORE THAN 10 WORDS FOR ONE LINE].
-    - Animation steps must closely correspond to lecture points.
-    - Do not apply any animation to lecture lines except for changing the color of corresponding line when its related animation is presented.
+    ## Fidelity to the brief / outline (MANDATORY)
+    - Use the brief / outline's own examples, numbers, contexts and wording. Do not invent new facts, data,
+      statistics, names, or extra worked examples beyond what the brief / outline gives, unless the brief / outline asks for them.
+    - Practice questions in the brief's test format (e.g. TKA multiple choice) are allowed ONLY if complete:
+      show the full question and every option on screen first, then check each option, then state the
+      answer. Use the brief / outline numbers and contexts where possible and make sure the answer is correct.
+    - Never mention an answer letter or option that was not shown on screen (e.g. "the answer is B"
+      without the options A-D visible), and never invent facts, data or statistics.
+    - If something the lesson needs is missing from the brief / outline, keep it generic and do not fill it with invented specifics.
+    """
 
-    ### Visual Design
-    - Colors: Background fixed at #000000, use ligt color for contrast.
-    - IMPORTANT: Provide hexadecimal codes for colors.
-    - Element Labeling: Assign clear colors and labels near all elements (formulas, etc.).
+    base_prompt += """
+    ## Storyboard Requirements (sinaule lesson spec)
 
-    ### Animation Effects
-    - Basic Animations: Appearance, movement, color changes, fade in/out, scaling.
-    - Emphasis Effects: Flashing, color changes, bolding to highlight key knowledge points.
+    Keep every section from the outline (same ids, order, role, mini_question, clippable,
+    clip_type, needs_context) and copy the outline's "color_map" to the top level unchanged.
+
+    ### Narration (spoken, not shown as text)
+    - "narration" is a list of spoken sentences, fast and energetic (~2.8 words/second).
+    - The FIRST sentence of every section is exactly its mini_question.
+    - mini_question is SHORT: <= 40 characters (~6 words). Numbers/context go in the next sentence.
+    - Length: hook <= 40 words; each segment 120-240 words (45-90 s); recap <= 80 words.
+    - Each sentence is self-contained; sentence boundaries are clean cut points.
+    - Never refer back to other sections ("as we saw earlier", "remember"); re-introduce what you need.
+    - Recap: last two sentences are the one-sentence insight and the open question.
+
+    ### Animations
+    - "animations" has exactly one entry per narration sentence (same order, 1:1).
+    - animations[0] is always "Mini-question appears at the top" (it is drawn by the base class).
+    - Picture before formula. Build step by step (Create/Write), morph (Transform), never hard-cut.
+    - One moving element at a time; dim the rest. A visual change every 3-5 s.
+    - <= 3 equation lines on screen; stack vertically (equation above, figure below).
+    - All key math stays in a narrow CENTRE column (9:16 safe zone, ~4.5 units wide);
+      nothing essential near the frame edges; the bottom 20% of the frame stays empty (captions).
+    - Use the colour map for every variable (refer to colours by variable name, e.g. "in colour of r").
+    - The last animation is the visual payoff, followed by a 1-2 s hold.
+    - "payoff" describes that final frame.
+    - "clip_title": <= 6 words, for clippable sections (burned into the clip's first 2 s).
 
     ### Constraints
-    - No panels or 3D methods.
-    - Avoid coordinate axes unless absolutely necessary.
-    - Focus animations on visualizing concepts that are difficult to grasp from lecture lines alone.
-    - Ensure that all animations are easy to understand.
-    - Do not involve any external elements (such as SVGs or other assets that require downloading or dependencies).
+    - Dark background; LaTeX (MathTex) for math; no 3D, no panels, no external files.
+    - Avoid coordinate axes unless the concept is a graph.
 
-    MUST output the storyboard design in JSON format:
-    {{
+    MUST output the storyboard in JSON:
+    {
+        "color_map": {"r": "#58C4DD"},
         "sections": [
-            {{
-                "id": "section_1",
-                "title": "Sec 1: Section Title",
-                "lecture_lines": ["Lecture line 1", "Lecture line 2", ...],
-                "animations": [
-                    "Animation step 1: ...",
-                    "Animation step 2: ...",
-                    ...
-                ]
-            }},
+            {
+                "id": "section_2",
+                "role": "segment",
+                "title": "Circumference",
+                "mini_question": "What does π actually measure?",
+                "narration": ["What does π actually measure?", "Sentence 2", ...],
+                "animations": ["Step 1: ...", "Step 2: ...", ...],
+                "payoff": "Circle rolls out into a line of length 2πr",
+                "clippable": true,
+                "clip_type": "proof_without_words",
+                "clip_title": "What π really measures",
+                "needs_context": false
+            },
             ...
         ]
-    }}
+    }
+    """
+
+    base_prompt += """
+    JSON rules: output ONE JSON object only (no prose). Inside string values never use straight
+    double quotes (") - write quoted words with typographic quotes “like this” or single quotes.
+    Escape backslashes in LaTeX as \\\\ (e.g. "\\\\frac{1}{2}").
     """
 
     return base_prompt

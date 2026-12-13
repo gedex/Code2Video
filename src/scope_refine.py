@@ -249,7 +249,37 @@ class ManimCodeErrorAnalyzer:
 
 class ScopeRefineFixer:
 
+    # sinaule: per-section context (class name, TeachingScene API, narration) so repairs keep the
+    # lesson content and the sinaule_scene contract instead of rewriting a generic scene.
+
+    def contract_violation(self, section_id: str, code: str, original_code: str = "") -> Optional[str]:
+        """Return why `code` breaks the sinaule scene contract, or None if it is fine."""
+        scene = f"{section_id.title().replace('_', '')}Scene"
+        if re.search(r"^\s*class\s+TeachingScene\b", code, re.M):
+            return "Do NOT define TeachingScene yourself; it is imported with `from sinaule_scene import *`."
+        if "from sinaule_scene import *" not in code:
+            return "Keep the line `from sinaule_scene import *` (plain import, no try/except)."
+        if not re.search(rf"^class\s+{scene}\s*\(\s*TeachingScene\s*\)\s*:", code, re.M):
+            return f"The scene class must be exactly `class {scene}(TeachingScene):` at module level."
+        # content check: the storyboard narration must be spoken verbatim (catches off-topic rewrites)
+        sentences = [x for x in self.section_narration.get(section_id, []) if x.strip()]
+        if sentences:
+            norm = lambda x: re.sub(r"\W+", " ", x).strip().lower()
+            body = norm(code)
+            missing = [x for x in sentences if norm(x) not in body]
+            if len(missing) > 0.2 * len(sentences):
+                return (f"Narration missing or changed: {len(sentences) - len(missing)}/{len(sentences)} storyboard "
+                        f"sentences found. Use every narration sentence verbatim in `with self.say(...)`, e.g. "
+                        f"{missing[0]!r}. Do not change the topic or language.")
+        count = lambda c: len(re.findall(r"self\.(?:say|ask)\(", c))
+        if original_code and count(code) < count(original_code):
+            return (f"You removed narration: the original had {count(original_code)} self.ask/self.say calls, "
+                    f"the fix has {count(code)}. Keep every narration sentence verbatim.")
+        return None
+
     def __init__(self, gpt_request_func, MAX_CODE_TOKEN_LENGTH):
+        self.section_context: Dict[str, str] = {}  # sinaule: per-instance lesson contract
+        self.section_narration: Dict[str, List[str]] = {}  # sinaule: storyboard sentences per section
         self.analyzer = ManimCodeErrorAnalyzer()
         self.request_gpt = gpt_request_func
         self.MAX_CODE_TOKEN_LENGTH = MAX_CODE_TOKEN_LENGTH
@@ -457,18 +487,19 @@ class ScopeRefineFixer:
 
         else:  # complete_rewrite
             specific_prompt = """
-            **COMPLETE REWRITE (Attempt 3):**
-            - Rewrite the scene with a simpler, more robust approach
-            - Use only verified Manim CE v0.19.0 features
-            - Implement basic animations that are guaranteed to work
-            - Focus on functionality over complexity
-            - Follow best practices for Scene construction
+            **SIMPLIFY THE FAILING PARTS (Attempt 3):**
+            - Replace only the animations that keep failing with simpler, verified Manim CE v0.19.0 ones
+            - Keep the class name, self.ask(...) first, every `with self.say(...)` sentence verbatim, self.payoff() last
+            - Do not change the topic, language, or narration text
             """
 
         return (
             base_prompt
             + specific_prompt
             + """
+
+            **Lesson contract (MUST keep):**
+            """ + self.section_context.get(section_id, "") + """
 
             **Requirements:**
             1. Output ONLY the complete, fixed Python code
@@ -495,6 +526,10 @@ class ScopeRefineFixer:
                     merged_code = self._merge_fixed_block(code, relevant_code, fixed_block, error_info)
                     if merged_code:
                         is_valid, syntax_error = self.validate_code_syntax(merged_code)
+                        violation = self.contract_violation(section_id, merged_code, code) if is_valid else None
+                        if violation:
+                            print(f"⚠️ Local repair broke the scene contract: {violation}")
+                            is_valid, syntax_error = False, violation
                         if is_valid:
                             is_dry_run_ok, dry_run_error = self.dry_run_test(merged_code, section_id, output_dir)
                             if is_dry_run_ok:
@@ -520,6 +555,7 @@ class ScopeRefineFixer:
     ) -> Optional[str]:
         """Multi-stage validation code repair"""
         logger.info(f"Start fixing the code errors for {section_id}")
+        original_code = current_code
 
         for attempt in range(1, max_attempts + 1):
             logger.info(f"Start fixing the code errors for {section_id} attempt {attempt}/{max_attempts}")
@@ -551,6 +587,13 @@ class ScopeRefineFixer:
                     continue
 
                 logger.info(f"Attempt {attempt}: Syntax validation passed")
+
+                violation = self.contract_violation(section_id, fixed_code, original_code)
+                if violation:
+                    logger.warning(f"Attempt {attempt}: Contract violation - {violation}")
+                    error_msg = violation
+                    current_code = fixed_code if "removed narration" not in violation else original_code
+                    continue
 
                 # Stage 2: Dry run test
                 is_dry_run_ok, dry_run_error = self.dry_run_test(fixed_code, section_id, output_dir)
@@ -608,6 +651,9 @@ class ScopeRefineFixer:
         3. Make minimal necessary changes
         4. Ensure compatibility with Manim CE v0.19.0
         5. Output ONLY the fixed Python code block
+        6. Keep every `with self.say("...")` / `self.ask(...)` call and its text unchanged
+        7. Never define TeachingScene; never wrap imports in try/except
+{self.section_context.get(section_id, "")}
 
         **Fixed Code:**
         """
